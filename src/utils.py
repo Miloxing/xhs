@@ -15,9 +15,12 @@ from collections import OrderedDict
 import execjs
 from .logger import logger
 import configparser
+import tempfile
+import threading
 
 OptionalStr = str | None
 OptionalDict = dict | None
+_config_lock = threading.RLock()
 
 
 class Color:
@@ -63,10 +66,12 @@ def dict_to_cookie_str(cookies_dict: dict) -> str:
 
 
 def read_config_value(file_path: str | Path, section: str, key: str) -> str | None:
-    config = configparser.ConfigParser()
+    config = configparser.RawConfigParser(interpolation=None)
+    config.optionxform = str
 
     try:
-        config.read(file_path, encoding='utf-8-sig')
+        with _config_lock:
+            config.read(file_path, encoding='utf-8-sig')
     except Exception as e:
         print(f"Error occurred while reading the configuration file: {e}")
         return None
@@ -82,29 +87,76 @@ def read_config_value(file_path: str | Path, section: str, key: str) -> str | No
     return None
 
 
-def update_config(file_path: str | Path, section: str, key: str, new_value: str) -> None:
-    config = configparser.ConfigParser()
+def update_config(file_path: str | Path, section: str, key: str, new_value: str) -> bool:
+    path = Path(file_path)
+    temp_path: Path | None = None
 
     try:
-        config.read(file_path, encoding='utf-8-sig')
-    except Exception as e:
-        print(f"An error occurred while reading the configuration file: {e}")
-        return
+        if '\n' in new_value or '\r' in new_value:
+            raise ValueError("Configuration values must not contain line breaks")
 
-    if section not in config:
-        print(f"Section [{section}] does not exist in the file.")
-        return
+        with _config_lock:
+            original_bytes = path.read_bytes()
+            has_bom = original_bytes.startswith(b'\xef\xbb\xbf')
+            content = original_bytes.decode('utf-8-sig' if has_bom else 'utf-8')
+            lines = content.splitlines(keepends=True)
 
-    # 转义%字符
-    escaped_value = new_value.replace('%', '%%')
-    config[section][key] = escaped_value
+            current_section = None
+            section_found = False
+            key_found = False
+            section_pattern = re.compile(r'^\s*\[([^]]+)]\s*(?:[#;].*)?$')
+            key_pattern = re.compile(rf'^(\s*{re.escape(key)}\s*=\s*).*$')
+            for index, line in enumerate(lines):
+                line_without_ending = line.rstrip('\r\n')
+                section_match = section_pattern.match(line_without_ending)
+                if section_match:
+                    current_section = section_match.group(1)
+                    section_found = section_found or current_section == section
+                    continue
+                if current_section != section:
+                    continue
+                key_match = key_pattern.match(line_without_ending)
+                if key_match:
+                    line_ending = line[len(line_without_ending):]
+                    lines[index] = f'{key_match.group(1)}{new_value}{line_ending}'
+                    key_found = True
+                    break
 
-    try:
-        with open(file_path, 'w', encoding='utf-8-sig') as configfile:
-            config.write(configfile)
+            if not section_found:
+                print(f"Section [{section}] does not exist in the file.")
+                return False
+            if not key_found:
+                print(f"Key [{key}] does not exist in section [{section}].")
+                return False
+
+            original_stat = path.stat()
+            encoding = 'utf-8-sig' if has_bom else 'utf-8'
+
+            with tempfile.NamedTemporaryFile(
+                    mode='w', encoding=encoding, dir=path.parent,
+                    prefix=f'.{path.name}.', suffix='.tmp', delete=False
+            ) as configfile:
+                temp_path = Path(configfile.name)
+                configfile.write(''.join(lines))
+                configfile.flush()
+                os.fsync(configfile.fileno())
+
+            os.chmod(temp_path, original_stat.st_mode)
+            try:
+                os.chown(temp_path, original_stat.st_uid, original_stat.st_gid)
+            except (AttributeError, PermissionError):
+                pass
+            os.replace(temp_path, path)
+            temp_path = None
+
         print(f"The value of {key} under [{section}] in the configuration file has been updated.")
+        return True
     except Exception as e:
-        print(f"Error occurred while writing to the configuration file: {e}")
+        print(f"Error occurred while updating the configuration file: {e}")
+        return False
+    finally:
+        if temp_path and temp_path.exists():
+            temp_path.unlink()
 
 
 def get_file_paths(directory: str) -> list:
@@ -203,4 +255,3 @@ def get_query_params(url: str, param_name: OptionalStr) -> dict | list[str]:
     else:
         values = query_params.get(param_name, [])
         return values
-    

@@ -48,6 +48,7 @@ recording = set()
 error_count = 0
 pre_max_request = 10
 max_request_lock = threading.Lock()
+weibo_lock = threading.Lock()
 error_window = []
 error_window_size = 10
 error_threshold = 5
@@ -818,8 +819,16 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                     elif record_url.find("weibo.com/") > -1:
                         platform = '微博直播'
                         with semaphore:
-                            json_data = asyncio.run(spider.get_weibo_stream_data(
-                                url=record_url, proxy_addr=proxy_address, cookies=weibo_cookie))
+                            with weibo_lock:
+                                current_weibo_cookie = (
+                                    utils.read_config_value(config_file, 'Cookie', 'weibo_cookie') or weibo_cookie
+                                )
+                                json_data = asyncio.run(spider.get_weibo_stream_data(
+                                    url=record_url, proxy_addr=proxy_address, cookies=current_weibo_cookie))
+                                if json_data and json_data.get('new_cookies'):
+                                    utils.update_config(
+                                        config_file, 'Cookie', 'weibo_cookie', json_data['new_cookies']
+                                    )
                             port_info = asyncio.run(stream.get_stream_url(
                                 json_data, record_quality, hls_extra_key='m3u8_url'))
 

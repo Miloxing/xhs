@@ -9,9 +9,11 @@ Copyright (c) 2023-2025 by Hmily, All Rights Reserved.
 Function: Get live stream data.
 """
 
+import asyncio
 import hashlib
 import random
 import subprocess
+import threading
 import time
 import uuid
 from operator import itemgetter
@@ -30,6 +32,8 @@ from .logger import script_path, logger
 from .room import get_sec_user_id, get_unique_id, UnsupportedUrlError
 from .http_clients.async_http import async_req
 from .ab_sign import ab_sign
+from .weibo_session import WeiboSession
+from . import xhs_app
 
 
 ssl_context = ssl.create_default_context()
@@ -765,6 +769,45 @@ async def get_bilibili_stream_data(url: str, qn: str = '10000', platform: str = 
         m3u8_url = host + base_url + extra
         return m3u8_url
 
+XHS_LINK_CACHE_TTL = 6 * 60 * 60
+_xhs_link_cache: dict = {}
+_xhs_link_cache_lock = threading.Lock()
+
+
+def _xhs_live_result(anchor_name: str, title: str, stream_id: str) -> dict:
+    flv_url = f"http://live-source-play.xhscdn.com/live/{stream_id}.flv"
+    return {
+        "anchor_name": anchor_name,
+        "is_live": True,
+        "title": title,
+        "flv_url": flv_url,
+        "m3u8_url": flv_url.replace('.flv', '.m3u8'),
+        'record_url': flv_url
+    }
+
+
+async def _resolve_xhs_link(url: str, proxy_addr: OptionalStr, headers: dict) -> tuple:
+    """xhslink short link -> (resolved_url, from_cache). Only good resolutions are cached."""
+    now = time.monotonic()
+    with _xhs_link_cache_lock:
+        cached = _xhs_link_cache.get(url)
+    if cached and now - cached[2] < XHS_LINK_CACHE_TTL:
+        return cached[0], True
+    resolved = await async_req(url, proxy_addr=proxy_addr, headers=headers, redirect_url=True)
+    if isinstance(resolved, str) and resolved.startswith('http') and 'xiaohongshu.com' in resolved:
+        host_id = get_params(resolved, "host_id")
+        profile = re.search("/user/profile/(.*?)(?=/|\\?|$)", resolved)
+        if host_id or profile:
+            with _xhs_link_cache_lock:
+                _xhs_link_cache[url] = (resolved, host_id or profile.group(1), now)
+    return resolved, False
+
+
+def _forget_xhs_link(url: str) -> None:
+    with _xhs_link_cache_lock:
+        _xhs_link_cache.pop(url, None)
+
+
 @trace_error_decorator
 async def get_xhs_stream_url(url: str, proxy_addr: OptionalStr = None, cookies: OptionalStr = None) -> dict:
     headers = {
@@ -772,16 +815,38 @@ async def get_xhs_stream_url(url: str, proxy_addr: OptionalStr = None, cookies: 
         'xy-common-params': 'platform=iOS&sid=session.1722166379345546829388',
         'referer': 'https://app.xhs.cn/',
     }
-    if cookies:
+    # 小红书cookie may now hold the burner's iOS-app sid: that is only ever sent to the
+    # app API (xhs_app), never to web pages. A plain web cookie keeps the old behaviour.
+    sid = xhs_app.parse_sid(cookies) if cookies else ''
+    if cookies and not sid:
         headers['Cookie'] = cookies
 
+    link_url = None
     if "xhslink.com" in url:
-        url = await async_req(url, proxy_addr=proxy_addr, headers=headers, redirect_url=True)
+        link_url = url
+        url, link_from_cache = await _resolve_xhs_link(url, proxy_addr, headers)
 
     host_id = get_params(url, "host_id")
     user_id = re.search("/user/profile/(.*?)(?=/|\\?|$)", url)
     user_id = user_id.group(1) if user_id else host_id
     result = {"anchor_name": '', "is_live": False}
+
+    if sid and user_id:
+        snapshot = await asyncio.to_thread(xhs_app.get_following_snapshot, sid, proxy_addr)
+        if snapshot.get("ok"):
+            user = (snapshot.get("users") or {}).get(user_id)
+            if user and user.get("live_unparsed"):
+                xhs_app.warn_live_unparsed(user_id)
+            elif user:
+                anchor_name = user.get("nickname") or f"小红书主播_{user_id}"
+                if user.get("is_live") and (user.get("stream_id") or user.get("room_id")):
+                    return result | _xhs_live_result(
+                        anchor_name, user.get("title") or '', user.get("stream_id") or user["room_id"])
+                result["anchor_name"] = anchor_name
+                return result
+            elif snapshot.get("complete"):
+                xhs_app.warn_not_followed(user_id)
+
     html_str = await async_req(url, proxy_addr=proxy_addr, headers=headers)
     match_data = re.search("<script>window.__INITIAL_STATE__=(.*?)</script>", html_str)
 
@@ -799,16 +864,11 @@ async def get_xhs_stream_url(url: str, proxy_addr: OptionalStr = None, cookies: 
                     anchor_name = get_params(live_link, "host_nickname")
                     flv_url = get_params(live_link, "flvUrl")
                     room_id = flv_url.split('live/')[1].split('.')[0]
-                    flv_url = f"http://live-source-play.xhscdn.com/live/{room_id}.flv"
-                    m3u8_url = flv_url.replace('.flv', '.m3u8')
-                    result |= {
-                        "anchor_name": anchor_name,
-                        "is_live": True,
-                        "title": title,
-                        "flv_url": flv_url,
-                        "m3u8_url": m3u8_url,
-                        'record_url': flv_url
-                    }
+                    if not anchor_name:
+                        # main.py drops a result with an empty anchor_name: never lose a live
+                        host_info = (stream_data.get("roomData") or {}).get("hostInfo") or {}
+                        anchor_name = host_info.get("nickName") or f"小红书主播_{user_id or room_id}"
+                    result |= _xhs_live_result(anchor_name, title, room_id)
                     return result
 
     profile_url = f"https://www.xiaohongshu.com/user/profile/{user_id}"
@@ -816,6 +876,8 @@ async def get_xhs_stream_url(url: str, proxy_addr: OptionalStr = None, cookies: 
     anchor_name = re.search("<title>@(.*?) 的个人主页</title>", html_str)
     if anchor_name:
         result["anchor_name"] = anchor_name.group(1)
+    elif link_url and link_from_cache:
+        _forget_xhs_link(link_url)  # cached resolution may be stale: resolve again next time
 
     return result
 
@@ -2005,83 +2067,78 @@ async def get_baidu_stream_data(url: str, proxy_addr: OptionalStr = None, cookie
 
 @trace_error_decorator
 async def get_weibo_stream_data(url: str, proxy_addr: OptionalStr = None, cookies: OptionalStr = None) -> dict:
-    def parse_weibo_json(raw_text: str, api_name: str) -> dict | None:
-        if not raw_text:
-            logger.warning(f"微博接口返回空内容({api_name})，可能cookie失效或被风控")
-            return None
-        cleaned = raw_text.strip()
-        for prefix in ("for (;;);", ")]}',"):
-            if cleaned.startswith(prefix):
-                cleaned = cleaned[len(prefix):].lstrip()
-                break
-        if cleaned and cleaned[0] not in "{[":
-            start = cleaned.find("{")
-            end = cleaned.rfind("}")
-            if start != -1 and end > start:
-                cleaned = cleaned[start:end + 1]
-        try:
-            return json.loads(cleaned)
-        except json.JSONDecodeError:
-            logger.warning(f"微博接口返回非JSON({api_name})，可能cookie失效或被风控")
-            return None
-
     base_url = url.split('?', maxsplit=1)[0]
-    default_cookie = (
-        'XSRF-TOKEN=qAP-pIY5V4tO6blNOhA4IIOD; '
-        'SUB=_2AkMRNMCwf8NxqwFRmfwWymPrbI9-zgzEieKnaDFrJRMxHRl-yT9kqmkhtRB6OrTuX5z9N_7qk9C3xxEmNR-8WLcyo2PM; '
-        'SUBP=0033WrSXqPxfM72-Ws9jqgMF55529P9D9WWemwcqkukCduUO11o9sBqA; '
-        'WBPSESS=Wk6CxkYDejV3DDBcnx2LOXN9V1LjdSTNQPMbBDWe4lO2HbPmXG_coMffJ30T-Avn_ccQWtEYFcq9fab1p5RR6PEI6w661JcW7-56BszujMlaiAhLX-9vT4Zjboy1yf2l'
-    )
-    cookie_str = cookies or default_cookie
-    headers = {
-        'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8,en-GB;q=0.7,en-US;q=0.6',
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:124.0) Gecko/20100101 Firefox/124.0',
-        'Referer': base_url if base_url.startswith('https://weibo.com') else 'https://weibo.com/',
-        'Cookie': cookie_str
-    }
-    xsrf_match = re.search(r'XSRF-TOKEN=([^;]+)', cookie_str)
-    if xsrf_match:
-        headers['X-XSRF-TOKEN'] = xsrf_match.group(1)
-
-    room_id = ''
+    referer = base_url if base_url.startswith('https://weibo.com') else 'https://weibo.com/'
+    web_api = ''
     if 'show/' in url:
         room_id = url.split('?')[0].split('show/')[1]
     else:
         uid = url.split('?')[0].rsplit('/u/', maxsplit=1)[1]
         web_api = f'https://weibo.com/ajax/statuses/mymblog?uid={uid}&page=1&feature=0'
-        json_str = await async_req(web_api, proxy_addr=proxy_addr, headers=headers)
-        json_data = parse_weibo_json(json_str, "mymblog")
-        if not json_data:
-            return {"anchor_name": '', "is_live": False}
-        for i in json_data.get('data', {}).get('list', []):
-            if i.get('page_info', {}).get('object_type') == 'live':
-                room_id = i.get('page_info', {}).get('object_id', '')
-                break
 
-    result = {"anchor_name": '', "is_live": False}
-    if room_id:
-        app_api = f'https://weibo.com/l/pc/anchor/live?live_id={room_id}'
-        # app_api = f'https://weibo.com/l/!/2/wblive/room/show_pc_live.json?live_id={room_id}'
-        json_str = await async_req(url=app_api, proxy_addr=proxy_addr, headers=headers)
-        json_data = parse_weibo_json(json_str, "live")
-        if not json_data:
-            return result
-        anchor_name = json_data.get('data', {}).get('user_info', {}).get('name', '')
-        result["anchor_name"] = anchor_name
-        live_status = json_data.get('data', {}).get('item', {}).get('status')
-        if live_status == 1:
-            result["is_live"] = True
-            live_title = json_data.get('data', {}).get('item', {}).get('desc', '')
-            play_url_list = json_data.get('data', {}).get('item', {}).get('stream_info', {}).get('pull', {})
-            m3u8_url = play_url_list.get('live_origin_hls_url', '')
-            flv_url = play_url_list.get('live_origin_flv_url', '')
-            result['title'] = live_title
-            if m3u8_url and flv_url:
-                result['play_url_list'] = [
-                    {"m3u8_url": m3u8_url, "flv_url": flv_url},
-                    {"m3u8_url": m3u8_url.split('_')[0] + '.m3u8', "flv_url": flv_url.split('_')[0] + '.flv'}
-                ]
-    return result
+    async with WeiboSession(cookies, proxy_addr=proxy_addr) as session:
+        async def fetch_once() -> tuple[dict, bool, str]:
+            current_room_id = room_id if 'show/' in url else ''
+            if web_api:
+                profile_data = await session.get_json(web_api, referer)
+                if profile_data is None:
+                    return {"anchor_name": '', "is_live": False}, False, 'mymblog'
+                for item in profile_data.get('data', {}).get('list', []):
+                    if item.get('page_info', {}).get('object_type') == 'live':
+                        current_room_id = item.get('page_info', {}).get('object_id', '')
+                        break
+
+            result = {"anchor_name": '', "is_live": False}
+            if not current_room_id:
+                return result, True, ''
+
+            app_api = f'https://weibo.com/l/pc/anchor/live?live_id={current_room_id}'
+            live_data = await session.get_json(app_api, referer)
+            if live_data is None:
+                return result, False, 'live'
+
+            data = live_data.get('data', {})
+            result['anchor_name'] = data.get('user_info', {}).get('name', '')
+            item = data.get('item', {})
+            if item.get('status') == 1:
+                pull = item.get('stream_info', {}).get('pull', {})
+                m3u8_url = pull.get('live_origin_hls_url', '')
+                flv_url = pull.get('live_origin_flv_url', '')
+                result |= {
+                    'is_live': True,
+                    'title': item.get('desc', ''),
+                }
+                if m3u8_url and flv_url:
+                    result['play_url_list'] = [
+                        {"m3u8_url": m3u8_url, "flv_url": flv_url},
+                        {
+                            "m3u8_url": m3u8_url.split('_')[0] + '.m3u8',
+                            "flv_url": flv_url.split('_')[0] + '.flv'
+                        }
+                    ]
+            return result, True, ''
+
+        result, valid, failed_api = await fetch_once()
+        if not valid:
+            if not session.refreshable_failure:
+                logger.warning(
+                    f"微博接口请求失败({failed_api}:{session.failure_reason})，本轮跳过自动刷新"
+                )
+                return result
+            validation_url = web_api or f'https://weibo.com/l/pc/anchor/live?live_id={room_id}'
+            logger.warning(f"微博会话无效({failed_api})，尝试自动刷新短期会话")
+            if not await session.refresh(validation_url, referer):
+                logger.warning("微博短期会话自动刷新失败，需要重新提供有效登录Cookie")
+                return result
+            result, valid, failed_api = await fetch_once()
+            if not valid:
+                logger.warning(f"微博短期会话刷新后接口仍不可用({failed_api})")
+                return result
+
+        new_cookies = session.changed_cookie_header()
+        if new_cookies:
+            result['new_cookies'] = new_cookies
+        return result
 
 
 @trace_error_decorator
