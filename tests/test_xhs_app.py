@@ -419,6 +419,77 @@ class SnapshotTests(AppTestCase):
         self.assertTrue(xhs_app.warn_not_followed(HOST))
 
 
+class PollTests(AppTestCase):
+    """poll_followings: main.py's loop keeps 关注即录制 going with no 小红书 line configured."""
+
+    def setUp(self):
+        super().setUp()
+        mock.patch.object(xhs_app, 'FOLLOW_SYNC_ENABLED', True).start()
+        self.calls = []
+        self.release = threading.Event()
+        self.release.set()
+
+        def fake_snapshot(sid, proxy_addr=None):
+            self.calls.append((sid, proxy_addr))
+            self.release.wait(5)
+            return {'ok': True}
+
+        mock.patch.object(xhs_app, 'get_following_snapshot', fake_snapshot).start()
+
+    def join(self):
+        xhs_app._poll_thread.join(5)
+        self.assertFalse(xhs_app._poll_thread.is_alive())
+
+    def test_needs_sid_and_follow_sync(self):
+        self.assertFalse(xhs_app.poll_followings(''))
+        self.assertFalse(xhs_app.poll_followings('web_session=abc'))
+        with mock.patch.object(xhs_app, 'FOLLOW_SYNC_ENABLED', False):
+            self.assertFalse(xhs_app.poll_followings(SID))
+        self.assertEqual([], self.calls)
+
+    def test_once_per_interval_new_sid_at_once(self):
+        self.assertTrue(xhs_app.poll_followings(f'sid={SID}&t=1', 'http://proxy:1'))
+        self.join()
+        self.assertEqual([(SID, 'http://proxy:1')], self.calls)
+        self.assertFalse(xhs_app.poll_followings(SID))      # within FOLLOW_POLL_INTERVAL
+        self.assertTrue(xhs_app.poll_followings(SID2))      # a new sid does not wait
+        self.join()
+        self.assertFalse(xhs_app.poll_followings(SID2))
+        xhs_app._poll_last -= xhs_app.FOLLOW_POLL_INTERVAL + 1
+        self.assertTrue(xhs_app.poll_followings(SID2))
+        self.join()
+        self.assertEqual([SID, SID2, SID2], [sid for sid, _ in self.calls])
+
+    def test_never_two_at_once(self):
+        self.release.clear()
+        self.assertTrue(xhs_app.poll_followings(SID))
+        self.assertFalse(xhs_app.poll_followings(SID2))     # even a new sid waits for the running poll
+        self.release.set()
+        self.join()
+        self.assertTrue(xhs_app.poll_followings(SID2))
+        self.join()
+        self.assertEqual([SID, SID2], [sid for sid, _ in self.calls])
+
+    def test_never_raises(self):
+        with mock.patch.object(xhs_app.threading, 'Thread', side_effect=RuntimeError('x')):
+            self.assertFalse(xhs_app.poll_followings(SID))
+        self.assertTrue(xhs_app.poll_followings(SID))       # a failed start does not count as a poll
+        self.join()
+
+    def test_shares_snapshot_cache_with_recorder_threads(self):
+        mock.patch.stopall()
+        AppTestCase.setUp(self)
+        mock.patch.object(xhs_app, 'FOLLOW_SYNC_ENABLED', True).start()
+        sync = mock.patch.object(xhs_app, '_start_follow_sync').start()
+        api = self.use_api(lambda r: json_response(page([user(HOST, '奈奈')])))
+        self.assertTrue(xhs_app.poll_followings(SID))
+        self.join()
+        self.assertEqual(1, len(api.requests))
+        sync.assert_called_once()                            # a stored snapshot starts the follow sync
+        self.assertIn(HOST, xhs_app.get_following_snapshot(SID)['users'])
+        self.assertEqual(1, len(api.requests))               # served from the shared cache
+
+
 ROOM_URL = f'https://www.xiaohongshu.com/livestream/569000?host_id={HOST}'
 PROFILE_URL = f'https://www.xiaohongshu.com/user/profile/{HOST}'
 SHORT_URL = 'http://xhslink.com/m/AbCdEf'

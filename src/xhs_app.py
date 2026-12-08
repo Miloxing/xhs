@@ -15,6 +15,8 @@ current live block (room id, flv url, title).
   host that is not configured yet to config/URL_config.ini (minus the exclusion
   list config/xhs_follow_exclude.txt) and comments out auto-added hosts that were
   unfollowed or excluded.  It runs in its own short-lived thread, one at a time.
+* main.py also calls poll_followings() every loop, so the followings are fetched
+  (and synced) even while URL_config.ini has no 小红书 line yet.
 """
 
 import copy
@@ -59,6 +61,7 @@ PAGE_DELAY = 0.15            # s between pages
 CONNECT_TIMEOUT = 5
 READ_TIMEOUT = 15
 
+FOLLOW_POLL_INTERVAL = 300   # s between main-loop fetches (poll_followings); a new sid fetches at once
 AUTH_PAUSE = 30 * 60         # s; sid expired -> stop calling the API (a new sid resumes at once)
 RISK_BACKOFF_START = 10 * 60
 RISK_BACKOFF_MAX = 2 * 60 * 60
@@ -270,8 +273,12 @@ _not_followed_warned = {}
 
 def reset_state():
     """Forget everything (tests / config reload)."""
-    global _sync_thread
+    global _sync_thread, _poll_thread, _poll_last, _poll_sid
     _sync_thread = None
+    with _poll_lock:
+        _poll_thread = None
+        _poll_last = None
+        _poll_sid = ''
     with _cv:
         _state.reset()
         _cv.notify_all()
@@ -386,6 +393,43 @@ def get_following_snapshot(sid, proxy_addr=None) -> dict:
         return _get_snapshot(sid, proxy_addr)
     except Exception as exc:
         return _result(False, 'error', f'{type(exc).__name__}')
+
+
+_poll_lock = threading.Lock()
+_poll_thread = None
+_poll_last = None            # monotonic time of the last poll started
+_poll_sid = ''
+
+
+def poll_followings(sid_value, proxy_addr=None) -> bool:
+    """Fetch the followings from main.py's loop, so 关注即录制 works with no 小红书 line configured.
+
+    Recorder threads only fetch while URL_config.ini has a 小红书 line; this keeps the
+    followings (and so sync_follows) going without one.  With a sid configured it starts
+    get_following_snapshot() in a daemon thread at most once per FOLLOW_POLL_INTERVAL
+    (at once for a new sid), never two at a time.  The shared snapshot cache and the
+    auth/risk/network pauses still apply.  -> True when a poll was started.  Never raises.
+    """
+    global _poll_thread, _poll_last, _poll_sid
+    try:
+        if not FOLLOW_SYNC_ENABLED:
+            return False
+        sid = parse_sid(sid_value)
+        if not sid:
+            return False
+        now = time.monotonic()
+        with _poll_lock:
+            if _poll_thread is not None and _poll_thread.is_alive():
+                return False
+            if sid == _poll_sid and _poll_last is not None and now - _poll_last < FOLLOW_POLL_INTERVAL:
+                return False
+            thread = threading.Thread(target=get_following_snapshot, args=(sid, proxy_addr),
+                                      name='xhs-follow-poll', daemon=True)
+            thread.start()
+            _poll_thread, _poll_last, _poll_sid = thread, now, sid
+        return True
+    except Exception:
+        return False
 
 
 def _warn_host(host_id: str, kind: str, message: str) -> bool:

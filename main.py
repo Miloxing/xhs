@@ -27,7 +27,7 @@ from urllib.error import URLError, HTTPError
 from typing import Any
 import configparser
 import httpx
-from src import spider, stream
+from src import spider, stream, xhs_app
 from src.proxy import ProxyDetector
 from src.utils import logger
 from src import utils
@@ -1933,7 +1933,17 @@ while True:
     laixiu_cookie = read_config_value(config, 'Cookie', 'laixiu_cookie', '')
     picarto_cookie = read_config_value(config, 'Cookie', 'picarto_cookie', '')
 
-    video_save_type_list = ("FLV", "MKV", "TS", "MP4", "MP3音频", "M4A音频", "MP3", "M4A")
+    # 小红书「关注即录制」: fetch the burner's followings even while no 小红书 line is configured
+    # (recorder threads only fetch for configured 小红书 lines). Same proxy choice as a 小红书 URL.
+    xhs_poll_url = 'https://www.xiaohongshu.com/'
+    xhs_poll_proxy = None
+    if proxy_addr and any(p.strip() and p.strip() in xhs_poll_url for p in enable_proxy_platform_list or []):
+        xhs_poll_proxy = proxy_addr
+    elif any(p.strip() and p.strip() in xhs_poll_url for p in extra_enable_proxy_platform_list or []):
+        xhs_poll_proxy = proxy_addr_bak or None
+    xhs_app.poll_followings(xhs_cookie, xhs_poll_proxy)
+
+    video_save_type_list =("FLV", "MKV", "TS", "MP4", "MP3音频", "M4A音频", "MP3", "M4A")
     if video_save_type and video_save_type.upper() in video_save_type_list:
         video_save_type = video_save_type.upper()
     else:

@@ -34,6 +34,9 @@
 ## 密钥
 
 - `config/config.ini` 的“小红书cookie”（iOS App 的 sid）和 `weibo_cookie` 只存在云电脑上，部署时都是空值或占位值。微博接口现在会返回“需要登录”，要换成有效的登录 cookie 才能录微博。
+- 小红书 sid（2026-12-08 已填）的抓法：iPhone 上用 Surge 解密 `edith.xiaohongshu.com`，从请求头 `xy-common-params` 里取 `sid=session.…`。Surge 的证书必须在「设置 → 通用 → 关于本机 → 证书信任设置」里打开完全信任，否则看起来像 App 做了证书校验（MitM Failed），其实没有。小号在手机上退出登录 sid 就失效，日志会提示“小红书App登录态(sid)已失效”。
+- 微博 cookie 里的 `SUB`、`WBPSESS` 是 HttpOnly，页面脚本读不到，要从浏览器开发者工具的网络面板里复制某个 `weibo.com/ajax/...` 请求的整行 `Cookie`。
+- 「关注即录制」：程序主循环每 5 分钟（新 sid 立即）自己拉一次小号的关注列表，`URL_config.ini` 里不需要先有小红书地址。**第一次**拉到非空列表时，当时已关注的账号会全部写进 `config/xhs_follow_exclude.txt`、不录，只有之后新关注的才自动加入。专门用来录制的小号，要在关注第一个主播之前先建一个只有注释的 `xhs_follow_exclude.txt`，这样关注的人都会录。
 - rclone 的 `1f` 远端用环境变量配，`RCLONE_CONFIG_1F_API_KEY` 是 Muse 保管库里 1fichier 密钥的替身（和 fic 用的同一把），出网时由代理换成真密钥。
 
 ## 从零重建
@@ -43,7 +46,7 @@
 1. 把本目录的 `xhs-rebuild.sh`、`xhs-watch.sh` 放进 `~/workspace/`。在 `xhs-rebuild.sh` 里填上出口代理地址，加可执行权限。
 2. 照 `xhs.env.example` 建 `~/workspace/xhs.env`（600），1fichier 密钥从保管库写替身。
 3. 先跑 `xhs-rebuild.sh`（这时还没有 `xhs.enabled`，只会 clone、装依赖、写单元），再跑 `venv/bin/python -m pytest -q tests`。
-4. 在 `config/config.ini` 填 cookie，在 `config/URL_config.ini` 填主播。
+4. 在 `config/config.ini` 填 cookie，在 `config/URL_config.ini` 填主播。原来的 `config/xhs_follow_exclude.txt` 和 `config/xhs_follow_state.json` 丢了的话，先建一个只有注释的 `xhs_follow_exclude.txt`（见上面「关注即录制」）。
 5. 按 `xhs-liveness.task.md` 重建 Muse 定时任务。
 6. `touch ~/workspace/xhs.enabled`，再跑一次 `xhs-rebuild.sh`。
 7. 看日志，哪个域名超时，就在 Muse 里批对应的卡。
