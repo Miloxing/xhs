@@ -1126,7 +1126,7 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                             real_url = select_source_url(record_url, port_info)
                             full_path = f'{default_path}/{platform}'
                             if real_url:
-                                now = datetime.datetime.today().strftime("%Y-%m-%d_%H-%M-%S")
+                                now = utils.filename_time()
                                 live_title = port_info.get('title')
                                 title_in_name = ''
                                 if live_title:
@@ -1246,7 +1246,7 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
 
                                 if only_audio_record or any(i in record_save_type for i in ['MP3', 'M4A']):
                                     try:
-                                        now = time.strftime("%Y-%m-%d_%H-%M-%S", time.localtime())
+                                        now = utils.filename_time()
                                         extension = "mp3" if "m4a" not in record_save_type.lower() else "m4a"
                                         name_format = "_%03d" if split_video_by_time else ""
                                         save_file_path = (f"{full_path}/{anchor_name}_{title_in_name}{now}"
@@ -1365,7 +1365,7 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
 
                                     try:
                                         if split_video_by_time:
-                                            now = time.strftime("%Y-%m-%d_%H-%M-%S", time.localtime())
+                                            now = utils.filename_time()
                                             save_file_path = f"{full_path}/{anchor_name}_{title_in_name}{now}_%03d.flv"
                                             command = [
                                                 "-map", "0",
@@ -1439,7 +1439,7 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
 
                                     try:
                                         if split_video_by_time:
-                                            now = time.strftime("%Y-%m-%d_%H-%M-%S", time.localtime())
+                                            now = utils.filename_time()
                                             save_file_path = f"{full_path}/{anchor_name}_{title_in_name}{now}_%03d.mkv"
                                             command = [
                                                 "-flags", "global_header",
@@ -1487,7 +1487,7 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
 
                                     try:
                                         if split_video_by_time:
-                                            now = time.strftime("%Y-%m-%d_%H-%M-%S", time.localtime())
+                                            now = utils.filename_time()
                                             save_file_path = f"{full_path}/{anchor_name}_{title_in_name}{now}_%03d.mp4"
                                             command = [
                                                 "-c:v", "copy",
@@ -1529,7 +1529,7 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
 
                                 else:
                                     if split_video_by_time:
-                                        now = time.strftime("%Y-%m-%d_%H-%M-%S", time.localtime())
+                                        now = utils.filename_time()
                                         filename = anchor_name + f'_{title_in_name}' + now + ".ts"
                                         print(f'{rec_info}/{filename}')
 
@@ -1659,7 +1659,7 @@ def backup_file(file_path: str, backup_dir_path: str, limit_counts: int = 6) -> 
         if not os.path.exists(backup_dir_path):
             os.makedirs(backup_dir_path)
 
-        timestamp = datetime.datetime.now().strftime('%Y-%m-%d_%H-%M-%S')
+        timestamp = utils.filename_time()
         backup_file_name = os.path.basename(file_path) + '_' + timestamp
         backup_file_path = os.path.join(backup_dir_path, backup_file_name).replace("\\", "/")
         shutil.copy2(file_path, backup_file_path)

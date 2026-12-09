@@ -17,10 +17,21 @@ from .logger import logger
 import configparser
 import tempfile
 import threading
+import time
+from datetime import datetime, timedelta, timezone
 
 OptionalStr = str | None
 OptionalDict = dict | None
 _config_lock = threading.RLock()
+
+# 文件名里的时间一律按东八区写，不跟运行机器的时区走（云电脑是 UTC）
+FILENAME_TZ = timezone(timedelta(hours=8))
+
+
+def filename_time(timestamp: float | None = None) -> str:
+    """文件名用的时间，如 2026-12-09_08-30-00，东八区"""
+    moment = datetime.fromtimestamp(time.time() if timestamp is None else timestamp, FILENAME_TZ)
+    return moment.strftime("%Y-%m-%d_%H-%M-%S")
 
 
 class Color:
